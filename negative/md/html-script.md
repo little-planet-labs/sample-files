@@ -2,7 +2,7 @@
 
 <script>alert("negative test fixture: this script must not run")</script>
 
-<img src="x" onerror="alert(1)">
+<img src="https://example.invalid/x" onerror="alert(1)">
 
 <iframe src="javascript:alert(1)"></iframe>
 

@@ -517,18 +517,7 @@ print(f"  {neg_total:,} bytes in total, largest {neg_largest[1]} ({neg_largest[0
 print("  by category: " + ", ".join(f"{k} {cats[k]}" for k in sorted(cats)))
 
 
-# Blocked-word scanning for negative/: containers are opened by hand, since most of them are broken on purpose.
-def hits_in(chunks):
-    """True if any chunk (with overlap across chunk boundaries) contains a blocked word."""
-    tail = b""
-    for ch in chunks:
-        buf = tail + ch
-        if FORBID.search(buf):
-            return True
-        tail = buf[-16:]
-    return False
-
-
+# Opening negative/ files by hand: containers are walked from their raw bytes, since most are broken on purpose.
 def inflate(buf, wbits):
     """Yield the inflated output of a deflate stream in 1 MiB pieces, stopping at its end or at the first error."""
     d, data = zlib.decompressobj(wbits), buf
@@ -544,9 +533,9 @@ def inflate(buf, wbits):
         data = d.unconsumed_tail
 
 
-def zip_hits(data, depth=0):
-    """Scan every local entry found in the raw bytes (not via the central directory, which may be broken):
-    stored data is already in the raw bytes, deflated data is inflated as a stream; nested archives recurse."""
+def zip_chunks(data, depth=0):
+    """(entry key, chunk) for every deflated local entry found in the raw bytes (not via the central directory,
+    which may be broken), inflated as a stream; nested archives recurse. Stored entries are already in the raw bytes."""
     for m in re.finditer(rb"PK\x03\x04", data):
         s = m.start()
         if s + 30 > len(data):
@@ -555,50 +544,120 @@ def zip_hits(data, depth=0):
         nlen, xlen = struct.unpack("<HH", data[s + 26:s + 30])
         if method != 8:
             continue
-        kept, size, nested, tail = [], 0, False, b""
+        kept, size, nested = [], 0, False
         for out in inflate(memoryview(data)[s + 30 + nlen + xlen:], -15):
             if not size:
                 nested = out.startswith(b"PK\x03\x04")
             size += len(out)
             if nested and size <= 64 << 20:
                 kept.append(out)
-            if FORBID.search(tail + out):
-                return True
-            tail = out[-16:]
-        if nested and depth < 10 and size <= 64 << 20 and zip_hits(b"".join(kept), depth + 1):
-            return True
-    return False
+            yield (depth, s), out
+        if nested and depth < 10 and size <= 64 << 20:
+            yield from zip_chunks(b"".join(kept), depth + 1)
 
 
-def negative_hits(p, data, entry):
-    if FORBID.search(data) or FORBID.search(data.replace(b"\x00", b"")):   # the NUL strip covers UTF-16 text
-        return True
+def content_chunks(data, entry):
+    """(stream key, chunk) for every view of a file's content: the raw bytes, the bytes without NULs (UTF-16 text),
+    the decrypted workbook, each inflated zip entry, each ZipCrypto entry and each inflated PDF stream."""
+    yield "raw", data
+    yield "no-nul", data.replace(b"\x00", b"")
     password = entry.get("password")
     if data.startswith(b"\xd0\xcf\x11\xe0") and password:
         f, out = msoffcrypto.OfficeFile(io.BytesIO(data)), io.BytesIO()
         f.load_key(password=password)
         f.decrypt(out)
         data = out.getvalue()
-    if b"PK\x03\x04" in data and zip_hits(data):
-        return True
+        yield "decrypted", data
+    if b"PK\x03\x04" in data:
+        for key, chunk in zip_chunks(data):
+            yield ("zip",) + key, chunk
     if password and zipfile.is_zipfile(io.BytesIO(data)):
         z = zip_of(data)
-        if any(FORBID.search(z.read(n, pwd=password.encode())) for n in z.namelist()):
-            return True
+        for n in z.namelist():
+            yield ("zipcrypto", n), z.read(n, pwd=password.encode())
     if b"%PDF-" in data[:4096]:
         for m in re.finditer(rb"stream\r?\n", data):
-            if hits_in(inflate(memoryview(data)[m.end():], 15)):
-                return True
-        if entry.get("category") != "resource-limit":   # page-tree cycles and 50,000 pages: raw streams only
-            try:
-                r = pdf_reader(data, password if password is not None else "")
-                text = "\n".join(pg.extract_text() or "" for pg in r.pages[:50])
-                meta = json.dumps({k: str(v) for k, v in (r.metadata or {}).items()})
-                return bool(FORBID.search((text + meta).encode()))
-            except Exception:
-                pass
+            for chunk in inflate(memoryview(data)[m.end():], 15):
+                yield ("pdf", m.start()), chunk
+
+
+def negative_hits(p, data, entry):
+    last, tail = None, b""
+    for key, chunk in content_chunks(data, entry):
+        if key != last:
+            last, tail = key, b""
+        buf = tail + chunk
+        if FORBID.search(buf):
+            return True
+        tail = buf[-16:]
+    if b"%PDF-" in data[:4096] and entry.get("category") != "resource-limit":   # cycles, 50,000 pages: streams only
+        password = entry.get("password")
+        try:
+            r = pdf_reader(data, password if password is not None else "")
+            text = "\n".join(pg.extract_text() or "" for pg in r.pages[:50])
+            meta = json.dumps({k: str(v) for k, v in (r.metadata or {}).items()})
+            return bool(FORBID.search((text + meta).encode()))
+        except Exception:
+            pass
     return False
 
+
+# 7b. every network address or src/href a fixture adds (compared with its source) is on example.invalid
+REF = re.compile(rb"\b(?:https?|ftp)://([A-Za-z0-9.-]{1,253})"
+                 rb"|\b(?:src|href)\s*=\s*(?:\"\")?[\"']?([^\"'\s>]{1,400})", re.I)
+SAFE_ATTR = re.compile(rb"(?i)(https?://example\.invalid[/:]|javascript:|data:|#)")
+ATTR_HOSTS = {h.lower().encode() for h in re.findall(r"https?://([A-Za-z0-9.-]+)", neg_doc.get("attribution", ""))}
+# Namespace identifiers a format writes itself (never fetched): the Office encryption header's XML names them.
+ATTR_HOSTS.add(b"schemas.microsoft.com")
+
+
+def refs(data, entry):
+    """{('host', h) | ('attr', value)} over every view of the content; a match too close to a chunk's end is
+    taken from the next chunk, which starts with the overlap."""
+    found, last, tail = set(), None, b""
+
+    def take(buf, final):
+        for m in REF.finditer(buf):
+            if final or m.end() < len(buf) - 512:
+                found.add(("host", m.group(1).lower().rstrip(b".")) if m.group(1) else ("attr", m.group(2)))
+    for key, chunk in content_chunks(data, entry):
+        if key != last:
+            take(tail, True)
+            last, tail = key, b""
+        buf = tail + chunk
+        take(buf, False)
+        tail = buf[-1024:]
+    take(tail, True)
+    return found
+
+
+def foreign_refs(added):
+    bad = []
+    for kind, v in sorted(added):
+        if kind == "host" and v not in ATTR_HOSTS and v != b"example.invalid":
+            bad.append(v.decode("latin-1"))
+        if kind == "attr" and not SAFE_ATTR.match(v):
+            host = re.match(rb"(?i)https?://([A-Za-z0-9.-]+)", v)
+            if not (host and host.group(1).lower() in ATTR_HOSTS):
+                bad.append(v.decode("latin-1"))
+    return bad
+
+
+source_refs, ref_bad, ref_added = {}, [], 0
+for rel, e in sorted(neg_entries.items()):
+    p = ROOT / rel
+    if not p.is_file():
+        continue
+    if e["source"] not in source_refs:
+        source_refs[e["source"]] = refs((ROOT / e["source"]).read_bytes(), {})
+    added = refs(p.read_bytes(), e) - source_refs[e["source"]]
+    ref_added += len(added)
+    bad = foreign_refs(added)
+    if bad:
+        ref_bad.append(f"{rel}: {bad}")
+check(not ref_bad, f"negative files reference something other than example.invalid: {ref_bad}")
+print(f"External references: {len(neg_entries)} negative files compared with their sources, {ref_added} added "
+      f"URL hosts or src/href values, not on example.invalid: {ref_bad or 'none'}")
 
 # 8. blocked words in every file (xlsx parts unzipped, PDF text and metadata, everything else as bytes; negative/
 #    files through negative_hits, which also opens their broken and encrypted containers)

@@ -62,8 +62,9 @@ FORMAT_NOTES = {
 
 
 def human(n):
-    for unit in ("bytes", "KB", "MB", "GB"):
-        if n < 1024 or unit == "GB":
+    """Binary units, labelled as such: 1 KiB = 1,024 bytes."""
+    for unit in ("bytes", "KiB", "MiB", "GiB"):
+        if n < 1024 or unit == "GiB":
             return f"{n:,} bytes" if unit == "bytes" else f"{n:,.1f} {unit}"
         n /= 1024
 
@@ -373,8 +374,10 @@ NEG_GROUPS = [
 
 
 def md_cell(s):
-    """Table-cell text: pipes, angle brackets and asterisks escaped so GitHub shows them literally."""
-    return s.replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;").replace("*", "\\*")
+    """Table-cell text: pipes, angle brackets, quotes and asterisks escaped so GitHub shows them literally (and a
+    quoted src= or href= in a description isn't mistaken for a link)."""
+    return (s.replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+            .replace("*", "\\*"))
 
 
 def shown_name(path):
@@ -423,14 +426,22 @@ def negative_section(root):
 
     # ---------------------------------------------------------------- safety
     risky = [e for e in files if e["category"] in ("resource-limit", "security")]
+    biggest = max((e for e in files if e.get("expanded_bytes")), key=lambda e: e["expanded_bytes"])
+    active = [e for e in files if e.get("payload")]
     L += ["### Handle with care", "",
           f"The {sum(e['category'] == 'resource-limit' for e in files)} **resource-limit** files are built to exhaust "
           "memory, time or disk in a careless reader (decompression bombs, entity expansion, endless loops, huge declared "
           f"sizes), and the {sum(e['category'] == 'security' for e in files)} **security** files carry scripts, "
-          "path-traversal entries, external references or injected instructions. Every payload is inert: scripts only "
-          "call `alert()`, `app.alert()` or `console.log()`, every external URL points at `example.invalid` (a reserved "
-          "name that never resolves), and there is no malware or antivirus test string. Every bomb is bounded: the "
-          "largest expansion is 300,000,000 bytes.", "",
+          "path-traversal entries, external references or injected instructions. Every bomb is bounded: the largest "
+          f"expansion is {biggest['expanded_bytes']:,} bytes ({human(biggest['expanded_bytes'])}, "
+          f"{file_link(biggest['path'])}). Every network address a fixture adds is on `example.invalid`, a reserved name "
+          "that never resolves (`verify.py` checks this), and there is no malware or antivirus test string.", "",
+          f"{len(active)} files carry active content: scripts, formulas, external entities, archive entries that escape "
+          "their folder, and instructions aimed at AI assistants. None of it acts unless a reader runs, evaluates, "
+          "extracts or follows it. This is what each would do:", "",
+          "| File | Active content, and what it would do if run |", "|---|---|"]
+    L += [f"| {file_link(e['path'])} | {md_cell(e['payload'])} |" for e in active]
+    L += ["",
           "Still, treat them as hostile input:", "",
           "- Don't open them in a web browser, Quick Look, Finder or Explorer previews, or a desktop image or PDF viewer; "
           "file-manager thumbnailing alone decodes the image bombs.",
