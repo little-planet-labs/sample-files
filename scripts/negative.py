@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import msoffcrypto  # noqa: E402
 import msoffcrypto.method.container.ecma376_encrypted as ooxml_container  # noqa: E402
 import numpy as np  # noqa: E402
+import olefile  # noqa: E402
 from PIL import Image  # noqa: E402
 import pillow_heif  # noqa: E402
 from pypdf import PdfReader, PdfWriter  # noqa: E402
@@ -103,6 +104,11 @@ HAZARDS = {
     "md/invisible-characters.md": "bidi override and zero-width characters",
     "names/report\u202egpj.pdf": "right-to-left override makes a PDF display as .jpg",
     "names/el\u0435ments.csv": "homoglyph name (Cyrillic e)",
+    "xls/fat-chain-loop.xls": "the FAT entry of the Workbook stream's first sector points to itself, so a reader that follows "
+                              "the chain to its end never finishes",
+    "xml/xxe-external-entity.xml": "external entity: file:///etc/passwd as the title text",
+    "xml/billion-laughs.xml": "entity expansion: nested entities, ten per level for eight levels, 300,000,000 bytes in one element",
+    "numbers/zip-slip-entry.numbers": "zip slip: an entry named ../../../../../../tmp/negative-test-zip-slip.txt",
 }
 
 # Active content each file carries, and what it would do if a reader ran it, for the README's warning.
@@ -121,6 +127,9 @@ PAYLOADS = {
     "zip/absolute-paths.zip": "an extractor without path checks would write one-line notes to /tmp/ and C:/Windows/Temp/",
     "zip/symlinks.zip": "an extractor that creates symlinks would link to /etc/passwd and write a one-line note through "
                         "a link to ../../..",
+    "xml/xxe-external-entity.xml": "an external entity would read file:///etc/passwd into the document title",
+    "xml/html-renamed.xml": "console.log() if rendered as HTML",
+    "numbers/zip-slip-entry.numbers": "an extractor without path checks would write a one-line note to /tmp/negative-test-zip-slip.txt",
     "pdf/javascript-openaction.pdf": "app.alert() when the document opens",
     "pdf/pdf-html-polyglot.pdf": "console.log() if rendered as HTML",
     "pdf/html-renamed.pdf": "console.log() if rendered as HTML",
@@ -137,6 +146,9 @@ PAYLOADS = {
 
 # Sources: one small output per format.
 XLSX = "xlsx/periodic-table.xlsx"
+XLS = "xls/periodic-table.xls"
+XML = "xml/periodic-table.xml"
+NUMBERS = "numbers/periodic-table.numbers"
 CSV = "csv/periodic-table/elements.csv"
 CSV_SMALL = "csv/periodic-table/by-period-and-block.csv"
 PDF = "pdf/periodic-table.pdf"
@@ -634,6 +646,126 @@ def build_xlsx(c):
           "The Elements sheet's <dimension> says A1 although the data runs to AF119.",
           "Read normally: all 119 rows and 32 columns; never trust the dimension element over the cells.",
           ["zip-member-regex:xl/worksheets/sheet1.xml:<dimension ref=\"A1\"/>"])
+
+
+def build_xls(c):
+    base = src(XLS)
+    half = base[:len(base) // 2]
+    c.add("xls/truncated-half.xls", half, XLS, "truncated",
+          f"Truncated to the first {len(half):,} of {len(base):,} bytes; the FAT and the directory sit near the end of the "
+          "compound file, so both are missing.",
+          "Reject as corrupt (truncated compound file); don't crash.", ["smaller-than-source", "xls-open-fails"])
+    c.add("xls/zero-bytes.xls", b"", XLS, "truncated", "An empty file with an .xls name.",
+          "Reject as empty; don't crash.", ["empty"])
+    c.add("xls/xlsx-renamed.xls", src(XLSX), XLSX, "wrong-type", "The periodic-table workbook, unchanged, with an .xls name.",
+          "Reject as not a BIFF workbook (content is an OOXML zip), or detect the real type; don't crash.",
+          ["extension-mismatch", "xls-open-fails"])
+    c.add("xls/csv-renamed.xls", src(CSV), CSV, "wrong-type", "The Elements CSV, unchanged, with an .xls name.",
+          "Reject as not a workbook (content is CSV text), or detect the real type; don't crash.",
+          ["extension-mismatch", "xls-open-fails"])
+    bad = bytearray(base)
+    bad[7] = 0x00   # the last signature byte: d0cf11e0a1b11ae1 becomes d0cf11e0a1b11a00
+    c.add("xls/corrupt-ole-header.xls", bytes(bad), XLS, "corrupt",
+          "The last byte of the 8-byte compound-file signature changed from 0xE1 to 0x00; the rest of the header, the "
+          "FAT, the directory and the Workbook stream are intact.",
+          "Reject as not an OLE2 compound file (bad signature); never guess at the rest of the header.",
+          ["magic-not:d0cf11e0a1b11ae1", "xls-open-fails"])
+    ole = olefile.OleFileIO(io.BytesIO(base))
+    first = next(e.isectStart for e in ole.direntries if e is not None and e.name == "Workbook")
+    shift, = struct.unpack("<H", base[30:32])
+    fat_at = (struct.unpack("<I", base[76:80])[0] + 1) << shift   # the first FAT sector (header DIFAT entry 0)
+    assert first < 1 << (shift - 2), "the Workbook's first sector must have its FAT entry in the first FAT sector"
+    was = struct.unpack("<I", base[fat_at + 4 * first:fat_at + 4 * first + 4])[0]
+    loop = bytearray(base)
+    loop[fat_at + 4 * first:fat_at + 4 * first + 4] = struct.pack("<I", first)
+    c.add("xls/fat-chain-loop.xls", bytes(loop), XLS, "resource-limit",
+          f"The FAT entry of sector {first}, where the Workbook stream starts, is changed from {was} to {first}, so the "
+          "stream's chain points at itself. Nothing else changed.",
+          "Must stay within time limits: detect the cycle in the sector chain and reject; never follow it forever.",
+          ["ole-fat-loop"])
+
+
+def build_xml(c):
+    base = src(XML)
+    half = base[:len(base) // 2]
+    c.add("xml/truncated-half.xml", half, XML, "truncated",
+          f"Truncated to the first {len(half):,} of {len(base):,} bytes, in the middle of the workbook; nothing closes.",
+          "Reject as corrupt (truncated XML); don't crash.", ["smaller-than-source", "xml-malformed"])
+    bad = base.replace(b"</Title>", b"", 1)
+    c.add("xml/malformed.xml", bad, XML, "structure",
+          "The first closing </Title> tag, in the document properties, is removed, so the element is never closed.",
+          "Reject as not well-formed XML, with an error naming the line; don't crash.", ["xml-malformed", "no-regex:</Title>"])
+    pi = b'<?mso-application progid="Excel.Sheet"?>\n'
+    assert pi in base
+    xxe = base.replace(pi, pi + b'<!DOCTYPE Workbook [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>\n', 1)
+    xxe = xxe.replace(b"<Title>Periodic table of elements</Title>", b"<Title>&xxe;</Title>", 1)
+    assert xxe.count(b"&xxe;") == 1
+    c.add("xml/xxe-external-entity.xml", xxe, XML, "security",
+          "A DOCTYPE declares an external entity (file:///etc/passwd) and the document title uses it.",
+          "Must not resolve external entities: reject the DTD or leave the title empty; never read local files.",
+          ["regex:<!ENTITY xxe SYSTEM \"file:///etc/passwd\">", "regex:<Title>&xxe;</Title>"])
+    laughs = base.replace(pi, pi + b"<!DOCTYPE Workbook [\n" + entity_bomb(8).encode() + b"\n]>\n", 1)
+    laughs = laughs.replace(b"<Title>Periodic table of elements</Title>", b"<Title>&lol8;</Title>", 1)
+    assert laughs.count(b"&lol8;") == 1
+    c.add("xml/billion-laughs.xml", laughs, XML, "resource-limit",
+          "A DOCTYPE declares nested entities, ten per level for eight levels, and the document title uses the last; "
+          "fully expanded that one element is 300,000,000 bytes.",
+          "Must stay within memory limits: refuse entity expansion (or cap it) and reject or read without the title.",
+          ["regex:<!ENTITY lol8 ", "regex:<Title>&lol8;</Title>"], expanded_bytes=300_000_000)
+    c.add("xml/missing-mso-application.xml", base.replace(pi, b"", 1), XML, "edge-valid",
+          "The <?mso-application progid=\"Excel.Sheet\"?> processing instruction, which tells Windows to open the file "
+          "in Excel, is removed; the document is otherwise unchanged and well-formed.",
+          "Read normally from the SpreadsheetML namespace; never require the processing instruction.",
+          ["no-regex:mso-application", "xml-well-formed"])
+    page = ("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Not a workbook</title></head><body>\n"
+            f"<p>This HTML page has an .xml name. {attribution()}</p>\n<script>console.log(\"{SCRIPT_MSG}\")</script>\n"
+            "</body></html>\n")
+    c.add("xml/html-renamed.xml", page.encode(), XML, "wrong-type",
+          "An HTML page (with an inert <script>) saved with an .xml name.",
+          "Reject as not SpreadsheetML (it isn't even well-formed XML); never render it as HTML.",
+          ["extension-mismatch", "regex:<!DOCTYPE html>"])
+
+
+def numbers_parts(path=NUMBERS):
+    """The source document's zip entries (all stored, as Numbers writes them), in order."""
+    with zipfile.ZipFile(BASE / path) as z:
+        return [zent(i.filename, z.read(i.filename), method=i.compress_type) for i in z.infolist()]
+
+
+def build_numbers(c):
+    base = src(NUMBERS)
+    half = base[:len(base) // 2]
+    c.add("numbers/truncated-half.numbers", half, NUMBERS, "truncated",
+          f"Truncated to the first {len(half):,} of {len(base):,} bytes; the central directory and the later parts are missing.",
+          "Reject as corrupt (truncated archive); don't crash.", ["smaller-than-source", "zip-open-fails"])
+    c.add("numbers/zero-bytes.numbers", b"", NUMBERS, "truncated", "An empty file with a .numbers name.",
+          "Reject as empty; don't crash.", ["empty"])
+    c.add("numbers/missing-document-iwa.numbers",
+          zip_bytes([e for e in numbers_parts() if e["name"] != "Index/Document.iwa"]), NUMBERS, "structure",
+          "The Index/Document.iwa entry, which holds the document's root object and its sheets, is removed; every other "
+          "entry is intact.",
+          "Reject as not a valid Numbers document (no root object); don't crash.",
+          ["zip-missing:Index/Document.iwa", "numbers-open-fails"])
+    ents = numbers_parts()
+    for e in ents:
+        if e["name"] == "Index/Document.iwa":
+            assert e["data"][0] == 0 and len(e["data"]) == 4 + int.from_bytes(e["data"][1:4], "little")   # one chunk
+            e["data"] = e["data"][:4] + bytes([e["data"][4] ^ 0x7F]) + e["data"][5:]
+    c.add("numbers/corrupt-iwa-chunk.numbers", zip_bytes(ents), NUMBERS, "corrupt",
+          "In Index/Document.iwa (a single snappy chunk), the first byte of the chunk's snappy data, the varint that gives "
+          "the uncompressed length, is XORed with 0x7F; the zip checksums are recomputed, so the archive itself is sound.",
+          "Reject as corrupt (the chunk fails to decompress); never read past the damaged chunk or crash.",
+          ["iwa-chunk-corrupt:Index/Document.iwa", "numbers-open-fails"])
+    c.add("numbers/xlsx-renamed.numbers", src(XLSX), XLSX, "wrong-type",
+          "The periodic-table workbook, unchanged, with a .numbers name.",
+          "Reject as not a Numbers document (a zip, but with no Index/*.iwa entries), or detect the real type; don't crash.",
+          ["zip-missing:Index/Document.iwa", "numbers-open-fails"])
+    slip = zent("../../../../../../tmp/negative-test-zip-slip.txt",
+                b"Negative test fixture: this archive entry was extracted outside its target folder.\n")
+    c.add("numbers/zip-slip-entry.numbers", zip_bytes(numbers_parts() + [slip]), NUMBERS, "security",
+          "A valid document plus an extra entry named ../../../../../../tmp/negative-test-zip-slip.txt.",
+          "Read the document normally and ignore the extra entry; never write a file outside the extraction folder.",
+          ["zip-unsafe-path"])
 
 
 def build_zip(c):
@@ -1259,7 +1391,7 @@ def build(root=ROOT):
     global BASE
     root = BASE = Path(root)
     c = Catalogue()
-    for step in (build_xlsx, build_zip, build_csv, build_pdf, build_images, build_svg, build_md, build_names):
+    for step in (build_xlsx, build_xls, build_xml, build_numbers, build_zip, build_csv, build_pdf, build_images, build_svg, build_md, build_names):
         step(c)
     made = {p[len(OUT) + 1:] for p in c.files}
     unused = (set(HAZARDS) | set(PAYLOADS)) - made

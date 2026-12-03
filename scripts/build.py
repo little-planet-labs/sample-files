@@ -4,8 +4,10 @@
     python scripts/build.py --refresh    # download again first
     python scripts/build.py --retrieved 2026-12-02   # set the retrieval date written into the outputs
 
-Outputs: xlsx/, csv/, md/, pdf/, the image folders (png/ jpg/ gif/ webp/ avif/ svg/ tiff/ bmp/ heic/),
-negative/ (broken files derived from those outputs, see negative.py) and README.md, which indexes them.
+Outputs: xlsx/; xls/ and xml/ (legacy Excel, see legacy_excel.py) and numbers/ (Apple Numbers, see
+apple_numbers.py), each converted from the finished .xlsx; csv/, md/, pdf/, the image folders (png/ jpg/ gif/
+webp/ avif/ svg/ tiff/ bmp/ heic/), negative/ (broken files derived from those outputs, see negative.py) and
+README.md, which indexes them.
 """
 import argparse
 import sys
@@ -13,14 +15,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from apple_numbers import write_numbers  # noqa: E402
 from common import CACHE, ROOT, download  # noqa: E402
 import fit  # noqa: E402
 import images  # noqa: E402
+from legacy_excel import write_spreadsheetml, write_xls  # noqa: E402
 import negative  # noqa: E402
 import periodic  # noqa: E402
 import readme  # noqa: E402
 import reports  # noqa: E402
 import sheets  # noqa: E402
+from workbook_model import read_workbook  # noqa: E402
 
 
 def main():
@@ -52,6 +57,16 @@ def main():
             dropped = reports.fit_report(book, out / "csv", did, out / "md" / f"{did}.md", out / "pdf" / f"{did}.pdf")
         note = f" (left out of the PDF, no glyph: {' '.join(sorted(dropped))})" if dropped else ""
         print(f"{did}: csv, md, pdf written{note}")
+
+    # The same workbooks in other spreadsheet formats, each converted from the finished .xlsx.
+    for sub in ("xls", "xml", "numbers"):
+        (out / sub).mkdir(exist_ok=True)
+    for did in ["periodic-table"] + fit_ids:
+        model = read_workbook(xdir / f"{did}.xlsx")
+        write_xls(model, out / "xls" / f"{did}.xls")
+        write_spreadsheetml(model, out / "xml" / f"{did}.xml")
+        write_numbers(model, out / "numbers" / f"{did}.numbers")
+        print(f"{did}: xls, xml, numbers written")
 
     inventory = images.render_all(CACHE, out / "csv", out)
     print(f"images written: {len(inventory)} images")

@@ -1,0 +1,5 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Not a workbook</title></head><body>
+<p>This HTML page has an .xml name. Periodic table of elements by hypothesis.sh (https://hypothesis.sh/datasets/periodic_table), licensed under CC BY 4.0 (https://creativecommons.org/licenses/by/4.0/).</p>
+<script>console.log("negative test fixture: this script must not run")</script>
+</body></html>

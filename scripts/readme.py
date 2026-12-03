@@ -8,10 +8,13 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
+from numbers_parser import Document
+import olefile
 from openpyxl import load_workbook
 from PIL import Image
 import pillow_heif
 from pypdf import PdfReader
+import xlrd
 
 from common import IMAGE_FORMATS
 
@@ -24,6 +27,32 @@ FORMAT_NOTES = {
               "Frozen header rows and autofilters; empty source values are empty cells, never 0.",
               "The ride workbook has {ride_sheets} sheets, including {undoc} sheets for FIT message types the FIT profile doesn't name.",
               "Text with CR LF line breaks is stored as `_x000D_` plus a line feed, the standard workbook escape."]),
+    "xls": ("The workbooks as legacy Excel 97-2003 files (BIFF8), converted from the XLSX files with xlwt.",
+            ["The same sheets, in the same order, with the same value in every cell.",
+             "Formula cells are still formulas and keep their cached results.",
+             "COUNTIFS and AVERAGEIFS, which Excel 2003 doesn't have, are rewritten as COUNTIF or SUMPRODUCT formulas. "
+             "A formula is only rewritten where both forms give the same result for this data.",
+             "Number formats, bold, solid fills, text wrap, vertical alignment, column widths and frozen panes are kept.",
+             "No autofilter and no document properties: xlwt can't write either. The attribution is on the About sheet.",
+             "{not_kept}"]),
+    "xml": ("The workbooks as Excel 2003 XML Spreadsheet files (SpreadsheetML, plain UTF-8 XML), converted from the XLSX files.",
+            ["The same sheets, in the same order, with the same value in every cell.",
+             "Formula cells are still formulas (in R1C1 notation) and keep their cached results. COUNTIFS and AVERAGEIFS "
+             "are rewritten as in the `.xls` files.",
+             "Number formats, bold, solid fills, text wrap, vertical alignment, column widths, frozen panes and the "
+             "autofilter range are kept.",
+             "Document properties: Title, Description (the attribution) and Created (the retrieval date, `{xml_created}`).",
+             "{not_kept}"]),
+    "numbers": ("The workbooks as Apple Numbers documents, converted from the XLSX files with numbers-parser.",
+                ["The same sheets, in the same order, each holding one table with the sheet's name and the same value in every cell.",
+                 "Formula cells hold their values only: numbers-parser can't write formulas.",
+                 "Every number is stored exactly: the format stores decimals, and each value is stored as the shortest "
+                 "decimal that reads back as the same number.",
+                 "Number formats, bold, solid fills, text wrap, vertical alignment and column widths are kept. Frozen rows "
+                 "and columns become the table's header rows and columns.",
+                 "No autofilter and no document properties: numbers-parser can't write either. The attribution is on the About sheet.",
+                 "{not_kept}",
+                 "{numbers_preview}"]),
     "csv": ("One CSV per workbook sheet, in a folder per dataset.",
             ["UTF-8 with a header row and LF line ends; formula cells hold their values.",
              "Date-times are ISO 8601 (`2025-09-20T07:21:10`) with the UTC offset in the column header or Unit column; durations are `h:mm:ss` text.",
@@ -99,6 +128,23 @@ def workbook_facts(p):
     return parts, formulas
 
 
+def xls_sheets(p):
+    bk = xlrd.open_workbook(str(p), on_demand=True)
+    n = bk.nsheets
+    bk.release_resources()
+    return n
+
+
+def xml_sheets(p):
+    return len(ET.parse(p).getroot().findall("{urn:schemas-microsoft-com:office:spreadsheet}Worksheet"))
+
+
+def numbers_sheets(p):
+    """(sheets, tables) of a .numbers document."""
+    doc = Document(p)
+    return len(doc.sheets), sum(len(s.tables) for s in doc.sheets)
+
+
 def summary_csv(root, did):
     out = {}
     with open(root / "csv" / did / "summary.csv", encoding="utf-8", newline="") as fh:
@@ -144,6 +190,46 @@ def xlsx_dates(root):
     return created, modified, zd
 
 
+def xls_dates(root):
+    """Creation and modification times set on any .xls compound-file directory entry, and the names of any
+    document-properties streams (none of either is written)."""
+    times, props = set(), set()
+    for p in sorted((root / "xls").glob("*.xls")):
+        with olefile.OleFileIO(str(p)) as ole:
+            times |= {t for e in ole.direntries if e for t in (e.createTime, e.modifyTime) if t}
+            props |= {"/".join(s) for s in ole.listdir() if s[-1].startswith("\x05")}
+    return times, props
+
+
+def xls_timestamps(root):
+    times, props = xls_dates(root)
+    if times or props:
+        return (f"- Legacy Excel (`.xls`): compound-file times {sorted(map(str, times))} and document properties "
+                f"{sorted(props)}.")
+    return ("- Legacy Excel (`.xls`): no timestamps. The compound-file directory entries have no creation or "
+            "modification times, and there are no document properties.")
+
+
+def xml_created(root):
+    """The document properties' Created value, if every .xml has the same one."""
+    vals = {ET.parse(p).getroot().findtext("{urn:schemas-microsoft-com:office:office}DocumentProperties/"
+                                           "{urn:schemas-microsoft-com:office:office}Created")
+            for p in sorted((root / "xml").glob("*.xml"))}
+    if len(vals) != 1:
+        raise ValueError(f"the .xml files have different Created values: {sorted(map(str, vals))}")
+    return vals.pop()
+
+
+def numbers_facts(root):
+    """(zip entry dates over every .numbers, whether every document has the same preview images)."""
+    dates, previews = set(), set()
+    for p in sorted((root / "numbers").glob("*.numbers")):
+        with zipfile.ZipFile(p) as z:
+            dates |= {i.date_time for i in z.infolist()}
+            previews.add(tuple(z.read(n) for n in sorted(z.namelist()) if n.startswith("preview")))
+    return ", ".join("{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(*d) for d in sorted(dates)), len(previews) == 1
+
+
 def write(root, cache, inventory, retrieved):
     root, cache = Path(root), Path(cache)
     pt = json.loads((cache / "periodic_table.json").read_text(encoding="utf-8"))
@@ -160,6 +246,14 @@ def write(root, cache, inventory, retrieved):
         parts, formulas = workbook_facts(x)
         rows.append((f"xlsx/{did}.xlsx", "XLSX", x.stat().st_size,
                      f"{len(parts)} sheets (data rows): " + ", ".join(parts) + f". {formulas} formula cells, all with cached values."))
+        p = root / "xls" / f"{did}.xls"
+        rows.append((f"xls/{did}.xls", "XLS", p.stat().st_size, f"{xls_sheets(p)} sheets, converted from the XLSX"))
+        p = root / "xml" / f"{did}.xml"
+        rows.append((f"xml/{did}.xml", "XML Spreadsheet 2003", p.stat().st_size, f"{xml_sheets(p)} sheets, converted from the XLSX"))
+        p = root / "numbers" / f"{did}.numbers"
+        n, tables = numbers_sheets(p)
+        rows.append((f"numbers/{did}.numbers", "Numbers", p.stat().st_size,
+                     f"{n} sheets, {'one table each' if tables == n else f'{tables} tables'}, converted from the XLSX"))
         for c in sorted((root / "csv" / did).glob("*.csv")):
             r, k = csv_shape(c)
             rows.append((f"csv/{did}/{c.name}", "CSV", c.stat().st_size, f"{r} rows × {k} columns (header included)"))
@@ -179,7 +273,9 @@ def write(root, cache, inventory, retrieved):
           "Generic sample files in many formats, built from two open datasets published by hypothesis.sh: the periodic "
           "table of elements, and four real activity recordings in Garmin's FIT format (a road ride, a ski day, a hike and "
           "a run). Each dataset is turned into a workbook, CSVs, a Markdown report, a PDF report and a set of images in "
-          f"{len(IMAGE_FORMATS)} image formats. Every file here is generated by `scripts/build.py`, which also writes this README.", "",
+          f"{len(IMAGE_FORMATS)} image formats. Each workbook is also converted to legacy Excel (`.xls`), Excel 2003 XML "
+          "Spreadsheet (`.xml`) and Apple Numbers (`.numbers`). Every file here is generated by `scripts/build.py`, which "
+          "also writes this README.", "",
           "## Attribution", "",
           f"- {pt['license']['attribution']} Upstream source: {pt['source']['name']} ({pt['source']['url']}), "
           f"licensed {pt['source']['license']}.",
@@ -259,20 +355,26 @@ def write(root, cache, inventory, retrieved):
 
     # ------------------------------------------------------------------ formats
     csvs = sorted((root / "csv").glob("*/*.csv"), key=lambda p: p.stat().st_size)
+    created, (numbers_dates, same_preview) = xml_created(root), numbers_facts(root)
     ride_parts, _ = workbook_facts(root / "xlsx" / f"{ride}.xlsx")
     fill = {"ride_sheets": len(ride_parts), "undoc": sum("undocumented" in p for p in ride_parts),
             "largest_csv": link(str(csvs[-1].relative_to(root))), "largest_csv_size": human(csvs[-1].stat().st_size),
             "bmp_grid_size": human((root / "bmp" / "periodic-table-grid.bmp").stat().st_size),
-            "pdf_meta": pdf_metadata(root)}
+            "pdf_meta": pdf_metadata(root), "xml_created": created,
+            "not_kept": "Not kept: the title's larger font, borders, horizontal alignment, and the hyperlinks on the "
+                        "About sheet (their URLs stay as text).",
+            "numbers_preview": "The preview images inside each document are numbers-parser's blank template "
+                               "(an empty \"Table 1\"), the same in every file, so they don't show the data."
+                               if same_preview else ""}
     L += ["## Formats", ""]
-    for folder in ["xlsx", "csv", "md", "pdf"] + IMAGE_FORMATS:
+    for folder in ["xlsx", "xls", "xml", "numbers", "csv", "md", "pdf"] + IMAGE_FORMATS:
         d = root / folder
         if not d.exists():
             continue
         fs = [p for p in d.rglob("*") if p.is_file() and not p.name.startswith(".")]
         head, points = FORMAT_NOTES[folder]
         L += [f"### `{folder}/`", "", f"{head} {len(fs)} files, {human(sum(p.stat().st_size for p in fs))} in total.", ""]
-        L += [f"- {pt_.format(**fill)}" for pt_ in points]
+        L += [f"- {pt_.format(**fill)}" for pt_ in points if pt_.format(**fill)]
         L.append("")
 
     # ------------------------------------------------------------------ special files
@@ -319,19 +421,27 @@ def write(root, cache, inventory, retrieved):
     # ------------------------------------------------------------------ rebuild
     L += ["## Rebuild and verify", "", "```",
           "python -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python scripts/build.py",
-          ".venv/bin/python scripts/verify.py", "```", "",
+          ".venv/bin/python scripts/verify.py",
+          ".venv/bin/python -m unittest tests.test_legacy_excel tests.test_apple_numbers", "```", "",
           "`build.py` downloads both datasets and the four `.fit` files into `.cache/` (not committed) on the first run "
           "and reuses them afterwards; `--refresh` downloads them again. The retrieval date written into the outputs "
           "(About sheets, reports) is the date the cache was filled, unless `--retrieved YYYY-MM-DD` is given.", "",
+          "The unit tests check the `.xls`, `.xml` and `.numbers` converters against the XLSX files. They write their "
+          "output to a temporary folder and take a few minutes. Run them from the repository root, by module name as "
+          "above: garmin-fit-sdk also installs a top-level package named `tests`, and the repository's own is found "
+          "first only when the current directory is the repository root.", "",
           f"These files record a retrieval date of {retrieved}. To rebuild them byte for byte, pass that date and use the same "
           "upstream data and the pinned versions in `requirements.txt`:", "", "```",
           f".venv/bin/python scripts/build.py --retrieved {retrieved}", "```", "",
           "Timestamps inside the files:",
-          f"- Workbooks: the document properties' created and modified times are fixed to the retrieval date "
+          f"- XLSX workbooks: the document properties' created and modified times are fixed to the retrieval date "
           f"(`{xlsx_dates(root)[0]}` and `{xlsx_dates(root)[1]}`), and every zip entry carries XlsxWriter's fixed date "
           f"(`{xlsx_dates(root)[2]}`).",
           "- PDFs: the creation and modification dates and the document ID come from ReportLab's invariant mode, which uses "
           f"a fixed date (`{pdf_dates(root)}`), not the retrieval date.",
+          xls_timestamps(root),
+          f"- Excel 2003 XML (`.xml`): the document properties' Created time is the retrieval date (`{created}`).",
+          f"- Numbers: every zip entry carries the fixed date `{numbers_dates}`.",
           "- Images, CSVs and Markdown: no timestamps are written.", "",
           "`verify.py` checks:",
           "- CSV row and column counts against the sheets.",
@@ -340,11 +450,16 @@ def write(root, cache, inventory, retrieved):
           "- Century ordinals.",
           "- PDF and Markdown text and attribution.",
           "- That every image opens, with its attribution metadata and animation sizes.",
+          "- That each `.xls`, `.xml` and `.numbers` file has the XLSX's sheets in order and the same value in every cell "
+          "(compared as CSV text); that formula cells are still formulas with cached results in the `.xls` and `.xml` "
+          "files and plain values in the `.numbers` files; and that the attribution is on every About sheet and in "
+          "the `.xml` document properties.",
           "- That every link and image path in this README resolves.",
           "- That every file in `negative/` is in its manifest and every manifest entry exists; that each file is broken "
           "the way its entry says (the entry's `checks`); and that no file is over 10 MiB or the folder over 60 MiB.",
           "- A blocked-word scan of every file, including the contents of the broken, nested and encrypted containers in "
-          "`negative/`.", ""]
+          "`negative/`. The `.xls`, `.xml` and `.numbers` files are also read through their readers, because their "
+          "text isn't all plain bytes (UTF-16 text, XML character references, compressed Numbers data).", ""]
     (root / "README.md").write_text("\n".join(L), encoding="utf-8")
 
 
@@ -357,6 +472,13 @@ def anchor(title):
 NEG_GROUPS = [
     ("xlsx", "workbooks (zip containers)", "Derived from [xlsx/periodic-table.xlsx](xlsx/periodic-table.xlsx) by "
      "rewriting its zip container or one of its XML parts. Parts that aren't mentioned are byte-for-byte the source's."),
+    ("xls", "legacy Excel workbooks", "Derived from [xls/periodic-table.xls](xls/periodic-table.xls), a BIFF8 workbook in "
+     "an OLE2 compound file, by damaging the compound file or by saving other content under the extension. There is no "
+     "encrypted .xls: the pinned msoffcrypto-tool can decrypt BIFF files but not create them."),
+    ("xml", "SpreadsheetML files", "Derived from [xml/periodic-table.xml](xml/periodic-table.xml), an Excel 2003 XML "
+     "Spreadsheet. Each file changes one thing in the text."),
+    ("numbers", "Numbers documents", "Derived from [numbers/periodic-table.numbers](numbers/periodic-table.numbers), a zip of "
+     "snappy-compressed IWA protobuf files; the zip is rewritten, or one IWA chunk is damaged."),
     ("zip", "zip archives", "Archive-level attacks and oddities, built around the Elements CSV or the workbook."),
     ("csv", "CSV files", "Derived from [csv/periodic-table/elements.csv](csv/periodic-table/elements.csv) (119 rows x 32 "
      "columns, UTF-8, LF line ends). Row numbers count the header as row 1."),

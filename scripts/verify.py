@@ -10,20 +10,29 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import urllib.parse
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from datetime import datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import msoffcrypto  # noqa: E402
+from numbers_parser import (  # noqa: E402
+    BoolCell, DateCell, Document, DurationCell, EmptyCell, NumberCell, RichTextCell, TextCell)
+from numbers_parser.constants import DECIMAL128_BIAS  # noqa: E402
 import olefile  # noqa: E402
+from openpyxl import load_workbook  # noqa: E402
 from PIL import Image  # noqa: E402
 import pillow_heif  # noqa: E402
 from pypdf import PasswordType, PdfReader  # noqa: E402
+import snappy  # noqa: E402
+import xlrd  # noqa: E402
 
 from common import IMAGE_FORMATS, ROOT, ordinal  # noqa: E402
 import sheets  # noqa: E402
@@ -58,9 +67,10 @@ datasets = sorted(p.stem for p in (ROOT / "xlsx").glob("*.xlsx"))
 
 # 1. CSV row and column counts against the sheets; formula cells have cached values
 csv_files = mism = formulas = no_cache = 0
+books = {}      # {dataset: sheets.read_book of its xlsx}, reused in section 1b
 for did in datasets:
     xp = ROOT / "xlsx" / f"{did}.xlsx"
-    book = sheets.read_book(xp)
+    book = books[did] = sheets.read_book(xp)
     for name, rows in book.items():
         p = ROOT / "csv" / did / f"{sheets.slug(name)}.csv"
         with open(p, encoding="utf-8", newline="") as fh:
@@ -80,6 +90,303 @@ for did in datasets:
 check(no_cache == 0, f"{no_cache} formula cells without a cached value")
 print(f"CSV: {csv_files} files checked against their sheets, {mism} row/column mismatches")
 print(f"Formulas: {formulas} formula cells, {no_cache} without a cached value")
+
+# 1b. the .xls, .xml and .numbers copies of each workbook: the xlsx's sheets in order, every cell's value (compared as
+#     its CSV text, sheets.cell_texts), formula cells, and the attribution. The text each format's reader sees is kept
+#     for the blocked-word scan in section 8, since the .xls may store text as UTF-16, the .xml may escape characters
+#     as character references, and the .numbers holds snappy-compressed protobufs that a byte scan can't read reliably.
+COPIES = {"xls": ".xls", "xml": ".xml", "numbers": ".numbers"}
+SS = "{urn:schemas-microsoft-com:office:spreadsheet}"
+OFFICE = "{urn:schemas-microsoft-com:office:office}"
+copy_text = {}      # {relative path: [bytes]}
+
+
+def is_duration(fmt):
+    """Durations are the cells with an [h]:mm:ss or [m]:ss format (see workbook_model.py)."""
+    return fmt.lower().startswith(("[h", "[m"))
+
+
+def from_serial(s, fmt):
+    """A date-time (rounded to the millisecond, as openpyxl reads the xlsx) or a duration from an Excel serial."""
+    if is_duration(fmt):
+        return timedelta(microseconds=round(s * 86400e6))
+    return sheets.EPOCH + timedelta(milliseconds=round(s * 86400000))
+
+
+def copy_csv_text(v, fmt):
+    """CSV text of a value read from a copy. Text is already decoded, so it isn't unescaped again."""
+    return v if isinstance(v, str) else sheets.cell_texts(v, fmt)[1]
+
+
+def xlsx_formulas_and_formats(path):
+    """({sheet: {(row, col): formula text}}, {sheet: {(row, col): number format}}) for the non-empty cells, read
+    from the xlsx itself (independently of workbook_model)."""
+    wb = load_workbook(path, read_only=True)
+    formulas, fmts = {}, {}
+    for ws in wb.worksheets:
+        fm = formulas[ws.title] = {}
+        nf = fmts[ws.title] = {}
+        for row in ws.iter_rows():
+            for c in row:
+                if getattr(c, "value", None) is None:
+                    continue
+                nf[(c.row - 1, c.column - 1)] = c.number_format
+                if c.data_type == "f":
+                    fm[(c.row - 1, c.column - 1)] = c.value
+    wb.close()
+    return formulas, fmts
+
+
+def xls_book(path):
+    """(sheet names, {sheet: {(row, col): csv text}}, text blobs) read with xlrd."""
+    bk = xlrd.open_workbook(str(path), formatting_info=True)
+    cells = {}
+    blobs = [n.encode() for n in bk.sheet_names()] + [(f.format_str or "").encode() for f in bk.format_map.values()]
+    for sh in bk.sheets():
+        got = cells[sh.name] = {}
+        for r in range(sh.nrows):
+            for c in range(sh.ncols):
+                t, v = sh.cell_type(r, c), sh.cell_value(r, c)
+                if t in (xlrd.XL_CELL_EMPTY, xlrd.XL_CELL_BLANK):
+                    continue
+                fmt = bk.format_map[bk.xf_list[sh.cell_xf_index(r, c)].format_key].format_str or "General"
+                if t == xlrd.XL_CELL_TEXT:
+                    blobs.append(v.encode())
+                elif t == xlrd.XL_CELL_DATE:
+                    v = from_serial(v, fmt)
+                elif t == xlrd.XL_CELL_BOOLEAN:
+                    v = bool(v)
+                elif t != xlrd.XL_CELL_NUMBER:
+                    v = f"(error cell {v!r})"
+                got[(r, c)] = copy_csv_text(v, fmt)
+    bk.release_resources()
+    return bk.sheet_names(), cells, blobs
+
+
+def biff_formulas(path):
+    """[{(row, col): (8 cached-result bytes, formula token length)}] per worksheet, from the FORMULA (0x0006)
+    records of the BIFF stream (xlrd reads their cached results but not whether a cell is a formula)."""
+    with olefile.OleFileIO(str(path)) as ole:
+        data = ole.openstream("Workbook").read()
+    pos, out = 0, []
+    while pos + 4 <= len(data):
+        rid, ln = struct.unpack_from("<HH", data, pos)
+        body = data[pos + 4:pos + 4 + ln]
+        pos += 4 + ln
+        if rid == 0x0809 and struct.unpack_from("<H", body, 2)[0] == 0x0010:   # BOF of a worksheet
+            out.append({})
+        elif rid == 0x0006:
+            row, col = struct.unpack_from("<2H", body, 0)
+            out[-1][(row, col)] = (body[6:14], struct.unpack_from("<H", body, 20)[0])
+    return out
+
+
+def biff_cached(result):
+    """A FORMULA record's result: a number, or (0xFFFF in bytes 6-7) a string or boolean whose type is byte 0.
+    An error (2) or empty (3) result counts as no cached value."""
+    return result[6:8] != b"\xff\xff" or result[0] in (0, 1)
+
+
+def xml_book(path):
+    """(sheet names, {sheet: {(row, col): csv text}}, {sheet: {(row, col): has a cached value}} for formula cells,
+    document properties, text blobs) read with xml.etree."""
+    root = ET.parse(path).getroot()
+    fmts = {}
+    for st in root.find(f"{SS}Styles"):
+        nf = st.find(f"{SS}NumberFormat")
+        fmts[st.get(f"{SS}ID")] = nf.get(f"{SS}Format") if nf is not None else "General"
+    names, cells, forms = [], {}, {}
+    for ws in root.findall(f"{SS}Worksheet"):
+        name = ws.get(f"{SS}Name")
+        names.append(name)
+        got, fm = cells.setdefault(name, {}), forms.setdefault(name, {})
+        r = -1
+        for row in ws.find(f"{SS}Table").findall(f"{SS}Row"):
+            r = int(row.get(f"{SS}Index")) - 1 if row.get(f"{SS}Index") else r + 1
+            c = -1
+            for cell in row.findall(f"{SS}Cell"):
+                c = int(cell.get(f"{SS}Index")) - 1 if cell.get(f"{SS}Index") else c + 1
+                data = cell.find(f"{SS}Data")
+                if cell.get(f"{SS}Formula") is not None:
+                    fm[(r, c)] = data is not None and data.get(f"{SS}Type") is not None
+                if data is None:
+                    continue
+                fmt, kind = fmts.get(cell.get(f"{SS}StyleID"), "General"), data.get(f"{SS}Type")
+                text = "".join(data.itertext())
+                if kind == "String":
+                    v = text
+                elif kind == "Boolean":
+                    v = text == "1"
+                elif kind == "DateTime":
+                    v = datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%f")
+                elif kind == "Number":
+                    v = int(text) if re.fullmatch(r"-?\d+", text) else float(text)
+                    v = from_serial(v, fmt) if is_duration(fmt) else v
+                else:
+                    v = f"(data type {kind!r})"
+                got[(r, c)] = copy_csv_text(v, fmt)
+    props = root.find(f"{OFFICE}DocumentProperties")
+    props = {} if props is None else {ch.tag.split("}")[1]: ch.text or "" for ch in props}
+    blobs = [t.encode() for el in root.iter() for t in [el.text, el.tail, *el.attrib.values()] if t and t.strip()]
+    return names, cells, forms, props, blobs
+
+
+def stored_decimal(cell):
+    """The exact decimal a Numbers number cell stores (cell storage v5: flags at bytes 8-11, then a decimal128 when
+    flag 0x1 is set). numbers-parser's Cell.value converts it to a float inexactly, so read it from the buffer."""
+    b = cell._buffer
+    if not struct.unpack_from("<i", b, 8)[0] & 1:
+        return None
+    b = b[12:28]
+    exp = (((b[15] & 0x7F) << 7) | (b[14] >> 1)) - DECIMAL128_BIAS
+    d = Decimal(int.from_bytes(b[:14], "little") | ((b[14] & 1) << 112)).scaleb(exp)
+    return -d if b[15] & 0x80 else d
+
+
+def decimal_value(d):
+    """The int or float a stored decimal denotes: an int when it is whole (below 1e21, where the two CSV texts
+    agree), else the double whose shortest form it is. Anything else is reported as the decimal itself."""
+    if d is None:
+        return "(number cell without a decimal)"
+    if d == d.to_integral_value() and abs(d) < Decimal("1e21"):
+        return int(d)
+    f = float(d)
+    return f if Decimal(repr(f)) == d else f"(decimal {d})"
+
+
+def numbers_book(path, fmts):
+    """(sheet names, {sheet: {(row, col): csv text}}, {sheet: [(row, col) of formula cells]}, {sheet: {(row, col):
+    text}}, text blobs) read with numbers_parser. fmts gives the xlsx number format per cell, for the CSV text of
+    date-times and durations."""
+    doc = Document(path)
+    names, cells, forms, texts = [], {}, {}, {}
+    blobs = [k.encode() for k in list(doc.styles) + list(doc.custom_formats)]
+    for s in doc.sheets:
+        names.append(s.name)
+        blobs.append(s.name.encode())
+        got, fm, tx = cells.setdefault(s.name, {}), forms.setdefault(s.name, []), texts.setdefault(s.name, {})
+        if not check(len(s.tables) == 1, f"{path.name}: sheet {s.name!r} has {len(s.tables)} tables, not 1"):
+            continue
+        table = s.tables[0]
+        blobs.append(table.name.encode())
+        fmt = fmts.get(s.name, {})
+        for r, row in enumerate(table.iter_rows()):
+            for c, cell in enumerate(row):
+                if cell.is_formula:
+                    fm.append((r, c))
+                if isinstance(cell, EmptyCell):
+                    continue
+                if isinstance(cell, (TextCell, RichTextCell)):
+                    v = tx[(r, c)] = cell.value
+                    blobs.append(v.encode())
+                elif isinstance(cell, NumberCell):
+                    v = decimal_value(stored_decimal(cell))
+                elif isinstance(cell, (BoolCell, DateCell, DurationCell)):
+                    v = cell.value
+                else:
+                    v = f"({type(cell).__name__})"
+                got[(r, c)] = copy_csv_text(v, fmt.get((r, c), "General"))
+    return names, cells, forms, texts, blobs
+
+
+def rc_name(rc):
+    return f"R{rc[0] + 1}C{rc[1] + 1}"
+
+
+def compare(book, names, cells, where):
+    """Mismatching cells of a copy against the xlsx's CSV text (the whole sheet grid, and anything outside it)."""
+    bad = []
+    if not check(names == list(book), f"{where}: sheets {names} differ from the xlsx's {list(book)}"):
+        bad.append(f"{where}: sheet names or order")
+    for name, rows in book.items():
+        got = cells.get(name, {})
+        grid = {(r, c) for r in range(len(rows)) for c in range(len(rows[0]) if rows else 0)}
+        for rc in sorted(grid | set(got)):
+            want = rows[rc[0]][rc[1]][1] if rc in grid else ""
+            if got.get(rc, "") != want:
+                bad.append(f"{where} {name}!{rc_name(rc)}: {got.get(rc, '')!r} != {want!r}")
+    return bad
+
+
+def tally(sub, rel, book, names, cells, blobs, about_has_attr):
+    """Count one copy's cells, value mismatches and About-sheet attribution; keep its text for section 8."""
+    st = copy_stats[sub]
+    bad = compare(book, names, cells, rel)
+    st["files"] += 1
+    st["cells"] += sum(len(rows) * (len(rows[0]) if rows else 0) for rows in book.values())
+    st["bad"] += len(bad)
+    check(not bad, f"{rel}: {len(bad)} cells differ from the xlsx, e.g. {bad[:3]}")
+    st["attr"] += check(about_has_attr, f"{rel}: attribution missing from the About sheet")
+    copy_text[rel] = blobs
+
+
+def formula_problems(xlsx, copy, where):
+    """Formula cells of the xlsx that aren't formulas in the copy, and formulas only the copy has."""
+    return ([f"{where}!{rc_name(rc)} not a formula" for rc in sorted(set(xlsx) - set(copy))] +
+            [f"{where}!{rc_name(rc)} a formula in the copy only" for rc in sorted(set(copy) - set(xlsx))])
+
+
+for sub, ext in COPIES.items():
+    want = sorted(f"{did}{ext}" for did in datasets)
+    have = sorted(p.name for p in (ROOT / sub).iterdir() if not p.name.startswith(".")) if (ROOT / sub).is_dir() else []
+    check(have == want, f"{sub}/ holds {have}, expected {want}")
+copy_stats = {sub: dict(files=0, cells=0, bad=0, formulas=0, formula_bad=0, attr=0) for sub in COPIES}
+copy_stats["xml"]["props"] = 0
+for did in datasets:
+    xp, book = ROOT / "xlsx" / f"{did}.xlsx", books[did]
+    xf, fmts = xlsx_formulas_and_formats(xp)
+    attr = attribution(did)
+
+    rel = f"xls/{did}.xls"
+    if (ROOT / rel).is_file():
+        names, cells, blobs = xls_book(ROOT / rel)
+        tally("xls", rel, book, names, cells, blobs, any(attr in t for t in cells.get("About", {}).values()))
+        recs = biff_formulas(ROOT / rel)
+        bad_f = []
+        for name, got in zip(xf, recs):
+            bad_f += formula_problems(xf[name], got, f"{rel} {name}")
+            bad_f += [f"{rel} {name}!{rc_name(rc)} without a cached value or formula tokens"
+                      for rc, (res, cce) in got.items() if not (biff_cached(res) and cce > 0)]
+        copy_stats["xls"]["formulas"] += sum(len(r) for r in recs)
+        copy_stats["xls"]["formula_bad"] += len(bad_f)
+        check(len(recs) == len(xf), f"{rel}: FORMULA records for {len(recs)} worksheets, the xlsx has {len(xf)} sheets")
+        check(not bad_f, f"{rel}: formula problems: {bad_f[:5]}")
+
+    rel = f"xml/{did}.xml"
+    if (ROOT / rel).is_file():
+        names, cells, forms, props, blobs = xml_book(ROOT / rel)
+        tally("xml", rel, book, names, cells, blobs, any(attr in t for t in cells.get("About", {}).values()))
+        bad_f = []
+        for name in xf:
+            got = forms.get(name, {})
+            bad_f += formula_problems(xf[name], got, f"{rel} {name}")
+            bad_f += [f"{rel} {name}!{rc_name(rc)} without a cached value" for rc, ok in got.items() if not ok]
+        copy_stats["xml"]["formulas"] += sum(len(v) for v in forms.values())
+        copy_stats["xml"]["formula_bad"] += len(bad_f)
+        check(not bad_f, f"{rel}: formula problems: {bad_f[:5]}")
+        copy_stats["xml"]["props"] += check(attr in props.get("Description", ""),
+                                            f"{rel}: attribution missing from the DocumentProperties Description")
+
+    rel = f"numbers/{did}.numbers"
+    if (ROOT / rel).is_file():
+        names, cells, forms, texts, blobs = numbers_book(ROOT / rel, fmts)
+        tally("numbers", rel, book, names, cells, blobs, any(attr in t for t in texts.get("About", {}).values()))
+        formula_texts = {f for v in xf.values() for f in v.values()}
+        bad_f = [f"{rel} {name}!{rc_name(rc)} is a formula" for name, v in forms.items() for rc in v]
+        bad_f += [f"{rel} {name}!{rc_name(rc)} holds formula text" for name, v in texts.items() for rc, t in v.items()
+                  if rc in xf.get(name, {}) or t in formula_texts]
+        copy_stats["numbers"]["formulas"] += sum(len(v) for v in xf.values())   # held as values here
+        copy_stats["numbers"]["formula_bad"] += len(bad_f)
+        check(not bad_f, f"{rel}: formula cells or formula text: {bad_f[:5]}")
+for sub, st in copy_stats.items():
+    if sub == "numbers":
+        formula_note = (f"{st['formulas']} xlsx formula cells held as values, {st['formula_bad']} formulas "
+                        "or cells with formula text")
+    else:
+        formula_note = f"{st['formulas']} formula cells, {st['formula_bad']} formula problems"
+    props_note = f", in DocumentProperties {st['props']}/{st['files']}" if "props" in st else ""
+    print(f"Copies {sub}/: {st['files']} files, {st['cells']:,} cells compared with the xlsx, {st['bad']} mismatches; "
+          f"{formula_note}; attribution on About {st['attr']}/{st['files']}{props_note}")
 
 # 2. text with CR LF survives into the CSVs (FIT session notes)
 crlf = 0
@@ -171,7 +478,8 @@ CATEGORIES = {"corrupt", "truncated", "wrong-type", "encoding", "structure", "re
               "edge-valid"}
 MAGIC = {".png": [b"\x89PNG\r\n\x1a\n"], ".jpg": [b"\xff\xd8\xff"], ".gif": [b"GIF87a", b"GIF89a"], ".pdf": [b"%PDF-"],
          ".xlsx": [b"PK\x03\x04"], ".zip": [b"PK\x03\x04", b"PK\x05\x06"], ".tiff": [b"II*\x00", b"MM\x00*"],
-         ".bmp": [b"BM"], ".svg": [b"<?xml", b"<svg"]}
+         ".bmp": [b"BM"], ".svg": [b"<?xml", b"<svg"], ".xls": [b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"],
+         ".xml": [b"<?xml"], ".numbers": [b"PK\x03\x04"]}
 BINARY = [m for ms in MAGIC.values() for m in ms if m not in (b"<?xml", b"<svg")] + [b"\xd0\xcf\x11\xe0"]
 
 
@@ -184,6 +492,44 @@ def type_matches_extension(name, data):
     if ext in MAGIC:
         return any(data.startswith(m) for m in MAGIC[ext])
     return b"\x00" not in data[:4096] and not any(data.startswith(m) for m in BINARY)   # text formats
+
+
+def fails(fn):
+    """True if fn raises: the reader under test rejects the file (any exception, but never a hang)."""
+    try:
+        fn()
+    except Exception:
+        return True
+    return False
+
+
+def open_numbers(data):
+    with tempfile.TemporaryDirectory() as d:
+        f = Path(d) / "x.numbers"
+        f.write_bytes(data)
+        return Document(f)
+
+
+def ole_fat_loop(data):
+    """True if a sector's FAT entry points at itself (read from the header's DIFAT, so no reader has to follow it)."""
+    shift, = struct.unpack("<H", data[30:32])
+    n_fat, = struct.unpack("<I", data[44:48])
+    fat = []
+    for i in range(min(n_fat, 109)):
+        at = (struct.unpack("<I", data[76 + 4 * i:80 + 4 * i])[0] + 1) << shift
+        fat += struct.unpack(f"<{(1 << shift) // 4}I", data[at:at + (1 << shift)])
+    return any(nxt == s for s, nxt in enumerate(fat))
+
+
+def iwa_chunk_corrupt(data, member):
+    """True if a chunk of the .iwa entry doesn't snappy-decompress (the entry itself unzips and passes its CRC)."""
+    raw = zip_of(data).read(member)
+    while raw:
+        n = int.from_bytes(raw[1:4], "little")
+        if raw[0] != 0 or fails(lambda: snappy.uncompress(raw[4:4 + n])):
+            return True
+        raw = raw[4 + n:]
+    return False
 
 
 def zip_of(data):
@@ -392,6 +738,16 @@ def neg_check(p, data, entry, check):
                     v = v * 26 + ch - 64
                 return v
             return max(num(s) for s in cols) >= int(arg)
+    if kind == "xls-open-fails":
+        return fails(lambda: xlrd.open_workbook(file_contents=data, formatting_info=True))
+    if kind == "numbers-open-fails":
+        return fails(lambda: open_numbers(data))
+    if kind == "ole-fat-loop":
+        return ole_fat_loop(data)
+    if kind == "iwa-chunk-corrupt":
+        return iwa_chunk_corrupt(data, arg)
+    if kind == "xml-well-formed":
+        return not fails(lambda: ET.fromstring(data))
     if kind == "xml-malformed":
         xml = zip_of(data).read(arg) if arg else data
         try:
@@ -659,9 +1015,10 @@ check(not ref_bad, f"negative files reference something other than example.inval
 print(f"External references: {len(neg_entries)} negative files compared with their sources, {ref_added} added "
       f"URL hosts or src/href values, not on example.invalid: {ref_bad or 'none'}")
 
-# 8. blocked words in every file (xlsx parts unzipped, PDF text and metadata, everything else as bytes; negative/
-#    files through negative_hits, which also opens their broken and encrypted containers)
-scanned, hits = 0, []
+# 8. blocked words in every file (xlsx and numbers parts unzipped, PDF text and metadata, the text the .xls, .xml and
+#    .numbers readers see (section 1b), everything else as bytes; negative/ files through negative_hits, which also
+#    opens their broken and encrypted containers)
+scanned, read_through, hits = 0, 0, []
 for dirpath, dirnames, filenames in os.walk(ROOT):
     dirnames[:] = [x for x in dirnames if x not in SKIP_DIRS]
     for fn in filenames:
@@ -677,8 +1034,9 @@ for dirpath, dirnames, filenames in os.walk(ROOT):
             if negative_hits(p, data, neg_entries.get(rel, {})):
                 hits.append(rel)
             continue
-        blobs = [data]
-        if fn.endswith(".xlsx"):
+        blobs = [data] + copy_text.get(rel, [])
+        read_through += rel in copy_text
+        if fn.endswith((".xlsx", ".numbers")):
             with zipfile.ZipFile(p) as z:
                 blobs += [z.read(n) for n in z.namelist()]
         if fn.endswith(".pdf"):
@@ -688,7 +1046,9 @@ for dirpath, dirnames, filenames in os.walk(ROOT):
         if any(FORBID.search(b) for b in blobs):
             hits.append(str(p.relative_to(ROOT)))
 check(not hits, f"blocked words found in {hits}")
-print(f"Blocked-word scan: {scanned} files, hits: {hits or 'none'}")
+check(read_through == len(copy_text), f"blocked-word scan read {read_through} of the {len(copy_text)} copies' text")
+print(f"Blocked-word scan: {scanned} files ({read_through} .xls/.xml/.numbers also through their readers), "
+      f"hits: {hits or 'none'}")
 
 print("\nRESULT:", "PASS" if not failures else "FAIL")
 for f in failures:

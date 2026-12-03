@@ -796,6 +796,72 @@
       ]
     },
     {
+      "path": "negative/numbers/corrupt-iwa-chunk.numbers",
+      "source": "numbers/periodic-table.numbers",
+      "category": "corrupt",
+      "change": "In Index/Document.iwa (a single snappy chunk), the first byte of the chunk's snappy data, the varint that gives the uncompressed length, is XORed with 0x7F; the zip checksums are recomputed, so the archive itself is sound.",
+      "expected": "Reject as corrupt (the chunk fails to decompress); never read past the damaged chunk or crash.",
+      "checks": [
+        "iwa-chunk-corrupt:Index/Document.iwa",
+        "numbers-open-fails"
+      ]
+    },
+    {
+      "path": "negative/numbers/missing-document-iwa.numbers",
+      "source": "numbers/periodic-table.numbers",
+      "category": "structure",
+      "change": "The Index/Document.iwa entry, which holds the document's root object and its sheets, is removed; every other entry is intact.",
+      "expected": "Reject as not a valid Numbers document (no root object); don't crash.",
+      "checks": [
+        "zip-missing:Index/Document.iwa",
+        "numbers-open-fails"
+      ]
+    },
+    {
+      "path": "negative/numbers/truncated-half.numbers",
+      "source": "numbers/periodic-table.numbers",
+      "category": "truncated",
+      "change": "Truncated to the first 80,224 of 160,449 bytes; the central directory and the later parts are missing.",
+      "expected": "Reject as corrupt (truncated archive); don't crash.",
+      "checks": [
+        "smaller-than-source",
+        "zip-open-fails"
+      ]
+    },
+    {
+      "path": "negative/numbers/xlsx-renamed.numbers",
+      "source": "xlsx/periodic-table.xlsx",
+      "category": "wrong-type",
+      "change": "The periodic-table workbook, unchanged, with a .numbers name.",
+      "expected": "Reject as not a Numbers document (a zip, but with no Index/*.iwa entries), or detect the real type; don't crash.",
+      "checks": [
+        "zip-missing:Index/Document.iwa",
+        "numbers-open-fails"
+      ]
+    },
+    {
+      "path": "negative/numbers/zero-bytes.numbers",
+      "source": "numbers/periodic-table.numbers",
+      "category": "truncated",
+      "change": "An empty file with a .numbers name.",
+      "expected": "Reject as empty; don't crash.",
+      "checks": [
+        "empty"
+      ]
+    },
+    {
+      "path": "negative/numbers/zip-slip-entry.numbers",
+      "source": "numbers/periodic-table.numbers",
+      "category": "security",
+      "change": "A valid document plus an extra entry named ../../../../../../tmp/negative-test-zip-slip.txt.",
+      "expected": "Read the document normally and ignore the extra entry; never write a file outside the extraction folder.",
+      "checks": [
+        "zip-unsafe-path"
+      ],
+      "hazard": "zip slip: an entry named ../../../../../../tmp/negative-test-zip-slip.txt",
+      "payload": "an extractor without path checks would write a one-line note to /tmp/negative-test-zip-slip.txt"
+    },
+    {
       "path": "negative/pdf/broken-xref.pdf",
       "source": "pdf/periodic-table.pdf",
       "category": "corrupt",
@@ -1063,6 +1129,71 @@
       "payload": "an external entity would read file:///etc/passwd into a <text> element"
     },
     {
+      "path": "negative/xls/corrupt-ole-header.xls",
+      "source": "xls/periodic-table.xls",
+      "category": "corrupt",
+      "change": "The last byte of the 8-byte compound-file signature changed from 0xE1 to 0x00; the rest of the header, the FAT, the directory and the Workbook stream are intact.",
+      "expected": "Reject as not an OLE2 compound file (bad signature); never guess at the rest of the header.",
+      "checks": [
+        "magic-not:d0cf11e0a1b11ae1",
+        "xls-open-fails"
+      ]
+    },
+    {
+      "path": "negative/xls/csv-renamed.xls",
+      "source": "csv/periodic-table/elements.csv",
+      "category": "wrong-type",
+      "change": "The Elements CSV, unchanged, with an .xls name.",
+      "expected": "Reject as not a workbook (content is CSV text), or detect the real type; don't crash.",
+      "checks": [
+        "extension-mismatch",
+        "xls-open-fails"
+      ]
+    },
+    {
+      "path": "negative/xls/fat-chain-loop.xls",
+      "source": "xls/periodic-table.xls",
+      "category": "resource-limit",
+      "change": "The FAT entry of sector 0, where the Workbook stream starts, is changed from 1 to 0, so the stream's chain points at itself. Nothing else changed.",
+      "expected": "Must stay within time limits: detect the cycle in the sector chain and reject; never follow it forever.",
+      "checks": [
+        "ole-fat-loop"
+      ],
+      "hazard": "the FAT entry of the Workbook stream's first sector points to itself, so a reader that follows the chain to its end never finishes"
+    },
+    {
+      "path": "negative/xls/truncated-half.xls",
+      "source": "xls/periodic-table.xls",
+      "category": "truncated",
+      "change": "Truncated to the first 39,936 of 79,872 bytes; the FAT and the directory sit near the end of the compound file, so both are missing.",
+      "expected": "Reject as corrupt (truncated compound file); don't crash.",
+      "checks": [
+        "smaller-than-source",
+        "xls-open-fails"
+      ]
+    },
+    {
+      "path": "negative/xls/xlsx-renamed.xls",
+      "source": "xlsx/periodic-table.xlsx",
+      "category": "wrong-type",
+      "change": "The periodic-table workbook, unchanged, with an .xls name.",
+      "expected": "Reject as not a BIFF workbook (content is an OOXML zip), or detect the real type; don't crash.",
+      "checks": [
+        "extension-mismatch",
+        "xls-open-fails"
+      ]
+    },
+    {
+      "path": "negative/xls/zero-bytes.xls",
+      "source": "xls/periodic-table.xls",
+      "category": "truncated",
+      "change": "An empty file with an .xls name.",
+      "expected": "Reject as empty; don't crash.",
+      "checks": [
+        "empty"
+      ]
+    },
+    {
       "path": "negative/xlsx/billion-laughs-shared-strings.xlsx",
       "source": "xlsx/periodic-table.xlsx",
       "category": "resource-limit",
@@ -1292,6 +1423,77 @@
       ],
       "hazard": "zip slip: an entry named ../../../../../../tmp/negative-test-zip-slip.txt",
       "payload": "an extractor without path checks would write a one-line note to /tmp/negative-test-zip-slip.txt"
+    },
+    {
+      "path": "negative/xml/billion-laughs.xml",
+      "source": "xml/periodic-table.xml",
+      "category": "resource-limit",
+      "change": "A DOCTYPE declares nested entities, ten per level for eight levels, and the document title uses the last; fully expanded that one element is 300,000,000 bytes.",
+      "expected": "Must stay within memory limits: refuse entity expansion (or cap it) and reject or read without the title.",
+      "checks": [
+        "regex:<!ENTITY lol8 ",
+        "regex:<Title>&lol8;</Title>"
+      ],
+      "expanded_bytes": 300000000,
+      "hazard": "entity expansion: nested entities, ten per level for eight levels, 300,000,000 bytes in one element"
+    },
+    {
+      "path": "negative/xml/html-renamed.xml",
+      "source": "xml/periodic-table.xml",
+      "category": "wrong-type",
+      "change": "An HTML page (with an inert <script>) saved with an .xml name.",
+      "expected": "Reject as not SpreadsheetML (it isn't even well-formed XML); never render it as HTML.",
+      "checks": [
+        "extension-mismatch",
+        "regex:<!DOCTYPE html>"
+      ],
+      "payload": "console.log() if rendered as HTML"
+    },
+    {
+      "path": "negative/xml/malformed.xml",
+      "source": "xml/periodic-table.xml",
+      "category": "structure",
+      "change": "The first closing </Title> tag, in the document properties, is removed, so the element is never closed.",
+      "expected": "Reject as not well-formed XML, with an error naming the line; don't crash.",
+      "checks": [
+        "xml-malformed",
+        "no-regex:</Title>"
+      ]
+    },
+    {
+      "path": "negative/xml/missing-mso-application.xml",
+      "source": "xml/periodic-table.xml",
+      "category": "edge-valid",
+      "change": "The <?mso-application progid=\"Excel.Sheet\"?> processing instruction, which tells Windows to open the file in Excel, is removed; the document is otherwise unchanged and well-formed.",
+      "expected": "Read normally from the SpreadsheetML namespace; never require the processing instruction.",
+      "checks": [
+        "no-regex:mso-application",
+        "xml-well-formed"
+      ]
+    },
+    {
+      "path": "negative/xml/truncated-half.xml",
+      "source": "xml/periodic-table.xml",
+      "category": "truncated",
+      "change": "Truncated to the first 107,876 of 215,752 bytes, in the middle of the workbook; nothing closes.",
+      "expected": "Reject as corrupt (truncated XML); don't crash.",
+      "checks": [
+        "smaller-than-source",
+        "xml-malformed"
+      ]
+    },
+    {
+      "path": "negative/xml/xxe-external-entity.xml",
+      "source": "xml/periodic-table.xml",
+      "category": "security",
+      "change": "A DOCTYPE declares an external entity (file:///etc/passwd) and the document title uses it.",
+      "expected": "Must not resolve external entities: reject the DTD or leave the title empty; never read local files.",
+      "checks": [
+        "regex:<!ENTITY xxe SYSTEM \"file:///etc/passwd\">",
+        "regex:<Title>&xxe;</Title>"
+      ],
+      "hazard": "external entity: file:///etc/passwd as the title text",
+      "payload": "an external entity would read file:///etc/passwd into the document title"
     },
     {
       "path": "negative/zip/absolute-paths.zip",
