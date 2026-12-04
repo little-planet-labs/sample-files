@@ -6,8 +6,8 @@
 
 Outputs: xlsx/; xls/ and xml/ (legacy Excel, see legacy_excel.py) and numbers/ (Apple Numbers, see
 apple_numbers.py), each converted from the finished .xlsx; csv/, md/, pdf/, the image folders (png/ jpg/ gif/
-webp/ avif/ svg/ tiff/ bmp/ heic/), negative/ (broken files derived from those outputs, see negative.py) and
-README.md, which indexes them.
+webp/ avif/ svg/ tiff/ bmp/ heic/), zip/ (valid zip archives of those outputs, see archives.py), negative/
+(broken files derived from those outputs, see negative.py) and README.md, which indexes them.
 """
 import argparse
 import sys
@@ -16,6 +16,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from apple_numbers import write_numbers  # noqa: E402
+import archives  # noqa: E402
 from common import CACHE, ROOT, download  # noqa: E402
 import fit  # noqa: E402
 import images  # noqa: E402
@@ -70,6 +71,8 @@ def main():
 
     inventory = images.render_all(CACHE, out / "csv", out)
     print(f"images written: {len(inventory)} images")
+    zips = archives.build(out)
+    print(f"zip archives written: {len(zips)}")
     neg = negative.build(out)
     print(f"negative test files written: {len(neg)}")
     readme.write(out, CACHE, inventory, retrieved)

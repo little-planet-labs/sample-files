@@ -660,6 +660,21 @@ The same reports as PDFs, with charts. 5 files, 1.2 MiB in total.
 - Text is extractable; charts are raster images with the same values in a table beside them.
 - Document info, identical in every PDF apart from the title: `/Title` is the report title; `/Author` is empty; `/CreationDate` is `D:20000101000000+00'00'`; `/Creator` is empty; `/Keywords` is empty; `/ModDate` is `D:20000101000000+00'00'`; `/Producer` is `ReportLab PDF Library - (opensource)`; `/Subject` is empty; `/Trapped` is `/False`. The dates and the document ID come from ReportLab's invariant mode, so they are the same in every build.
 
+### `zip/`
+
+Valid zip archives of outputs already in this repository. 7 files, 24.9 MiB in total.
+
+- Every entry is a byte-for-byte copy of a file listed above and keeps its attribution; the one exception is the one-line `README.txt` in `nested.zip`.
+- Entries are in sorted order, with fixed dates, permissions and compression level (see the timestamps below).
+- Each archive is under 10 MiB. Invalid and unusual archives are in `negative/zip/`.
+- [zip/csv-all.zip](zip/csv-all.zip): 1.8 MiB, 95 entries (6 of them directories), deflate. The csv folders of all five datasets, with explicit directory entries.
+- [zip/images-stored.zip](zip/images-stored.zip): 2.5 MiB, 9 entries, stored. The periodic table PNGs, stored without compression.
+- [zip/nested.zip](zip/nested.zip): 7.7 MiB, 2 entries, deflate and stored. periodic-table.zip inside another archive, one level deep, next to a one-line README.txt.
+- [zip/old-west-austin-deep-eddy-2026-05-03.zip](zip/old-west-austin-deep-eddy-2026-05-03.zip): 5.1 MiB, 77 entries, deflate. Every output of the run dataset, the smallest of the four FIT datasets, under their repository paths.
+- [zip/periodic-table.zip](zip/periodic-table.zip): 7.7 MiB, 77 entries, deflate. Every output of the periodic table dataset (xlsx, xls, xml, numbers, csv folder, md, pdf and its images in every image format), under their repository paths.
+- [zip/unicode-names.zip](zip/unicode-names.zip): 85.1 KiB, 3 entries, deflate. Three periodic table files under non-ASCII names (UTF-8 name flag set).
+- [zip/zip64.zip](zip/zip64.zip): 948 bytes, 1 entry, deflate. One small file whose local header carries a zip64 extra field.
+
 ### `png/`
 
 Lossless PNG renders of every image. 35 files, 5.0 MiB in total.
@@ -1186,6 +1201,7 @@ Timestamps inside the files:
 - Legacy Excel (`.xls`): no timestamps. The compound-file directory entries have no creation or modification times, and there are no document properties.
 - Excel 2003 XML (`.xml`): the document properties' Created time is the retrieval date (`2026-12-02T00:00:00Z`).
 - Numbers: every zip entry carries the fixed date `1980-01-01 00:00:00`.
+- Zip archives (`zip/`): every entry carries the date `1980-01-01 00:00:00` (the earliest a zip can hold), not the retrieval date. The archives hold no comments and no extra fields except the zip64 field in `zip64.zip`.
 - Images, CSVs and Markdown: no timestamps are written.
 
 `verify.py` checks:
@@ -1196,6 +1212,7 @@ Timestamps inside the files:
 - PDF and Markdown text and attribution.
 - That every image opens, with its attribution metadata and animation sizes.
 - That each `.xls`, `.xml` and `.numbers` file has the XLSX's sheets in order and the same value in every cell (compared as CSV text); that formula cells are still formulas with cached results in the `.xls` and `.xml` files and plain values in the `.numbers` files; and that the attribution is on every About sheet and in the `.xml` document properties.
+- That every archive in `zip/` opens and passes its CRC test; that its entries are the expected ones and, except `README.txt` and the inner archive in `nested.zip`, byte-identical to the repository files they copy; and that the entry dates, compression methods, UTF-8 name flag and zip64 field are as documented.
 - That every link and image path in this README resolves.
 - That every file in `negative/` is in its manifest and every manifest entry exists; that each file is broken the way its entry says (the entry's `checks`); and that no file is over 10 MiB or the folder over 60 MiB.
-- A blocked-word scan of every file, including the contents of the broken, nested and encrypted containers in `negative/`. The `.xls`, `.xml` and `.numbers` files are also read through their readers, because their text isn't all plain bytes (UTF-16 text, XML character references, compressed Numbers data).
+- A blocked-word scan of every file, including the contents of the archives in `zip/` and of the broken, nested and encrypted containers in `negative/`. The `.xls`, `.xml` and `.numbers` files are also read through their readers, because their text isn't all plain bytes (UTF-16 text, XML character references, compressed Numbers data).

@@ -1015,6 +1015,242 @@ check(not ref_bad, f"negative files reference something other than example.inval
 print(f"External references: {len(neg_entries)} negative files compared with their sources, {ref_added} added "
       f"URL hosts or src/href values, not on example.invalid: {ref_bad or 'none'}")
 
+# 7c. zip/: the valid archives (see scripts/archives.py)
+ZIP_DIR = ROOT / "zip"
+ZIP_DATE = (1980, 1, 1, 0, 0, 0)
+ZIP_FILE_ATTR, ZIP_DIR_ATTR = 0o100644 << 16, (0o40755 << 16) | 0x10
+ZIP_PERIODIC, ZIP_RUN = "periodic-table", "old-west-austin-deep-eddy-2026-05-03"
+ZIP_README = "periodic-table.zip is the periodic table dataset archive, nested one level inside this archive.\n"
+ZIP_UNICODE = {"tabla periódica/elementos.csv": "csv/periodic-table/elements.csv",
+               "元素周期表/elements.md": "md/periodic-table.md",
+               "élément/density.png": "png/periodic-table-density.png"}
+ZIP_NAMES = [f"{ZIP_PERIODIC}.zip", f"{ZIP_RUN}.zip", "csv-all.zip", "images-stored.zip", "nested.zip",
+             "unicode-names.zip", "zip64.zip"]
+
+
+def zip_mirror(did):
+    """Repository paths of every output of a dataset: its file in each spreadsheet/report folder, its csv folder,
+    and its images in every image folder."""
+    rels = [f"{f}/{did}.{f}" for f in ("xlsx", "xls", "xml", "numbers", "pdf")] + [f"md/{did}.md"]
+    rels += [p.relative_to(ROOT).as_posix() for p in (ROOT / "csv" / did).iterdir()
+             if not p.name.startswith(".")]
+    for fmt in IMAGE_FORMATS:
+        rels += [p.relative_to(ROOT).as_posix() for p in (ROOT / fmt).iterdir()
+                 if p.name.startswith(did + "-") and not p.name.startswith(".")]
+    return rels
+
+
+def zip_expected(name):
+    """{entry name: (repository file it copies | bytes | None for a directory, compression method)}"""
+    D, S = zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED
+    if name in (f"{ZIP_PERIODIC}.zip", f"{ZIP_RUN}.zip"):
+        return {r: (ROOT / r, D) for r in zip_mirror(name[:-4])}
+    if name == "csv-all.zip":
+        csvs = [p.relative_to(ROOT).as_posix() for did in datasets
+                for p in (ROOT / "csv" / did).iterdir() if not p.name.startswith(".")]
+        return {**{r: (ROOT / r, D) for r in csvs}, "csv/": (None, S), **{f"csv/{d}/": (None, S) for d in datasets}}
+    if name == "images-stored.zip":
+        return {f"png/{p.name}": (p, S) for p in (ROOT / "png").iterdir()
+                                    if p.name.startswith(ZIP_PERIODIC + "-") and not p.name.startswith(".")}
+    if name == "nested.zip":
+        return {"README.txt": (ZIP_README.encode(), D), "periodic-table.zip": (ZIP_DIR / "periodic-table.zip", S)}
+    if name == "unicode-names.zip":
+        return {n: (ROOT / r, D) for n, r in ZIP_UNICODE.items()}
+    if name == "zip64.zip":
+        return {"about.csv": (ROOT / "csv/periodic-table/about.csv", D)}
+    return None
+
+
+def zip_local_extra(path, info):
+    with open(path, "rb") as f:
+        f.seek(info.header_offset)
+        head = f.read(30)
+        nlen, xlen = struct.unpack("<HH", head[26:30])
+        return f.read(nlen + xlen)[nlen:]
+
+
+def zip_problems(path, name):
+    """Everything wrong with one archive, judged as the archive called `name` (the file at `path` may be a copy)."""
+    bad, expected = [], zip_expected(name)
+    try:
+        z = zipfile.ZipFile(path)
+    except Exception as e:
+        return [f"does not open: {e}"]
+    with z:
+        try:
+            first = z.testzip()
+        except Exception as e:
+            return [f"testzip raised {type(e).__name__}"]
+        if first is not None:
+            bad.append(f"testzip: bad entry {first}")
+        infos = z.infolist()
+        names = [i.filename for i in infos]
+        if len(names) != len(set(names)):
+            bad.append("duplicate entry names")
+        if set(names) != set(expected):
+            bad.append(f"entries differ: missing {sorted(set(expected) - set(names))[:3]}, "
+                       f"extra {sorted(set(names) - set(expected))[:3]}")
+        if names != sorted(names):
+            bad.append("entries are not in sorted order")
+        if z.comment:
+            bad.append("archive comment")
+        for i in infos:
+            n = i.filename
+            if i.date_time != ZIP_DATE:
+                bad.append(f"{n}: date {i.date_time}")
+            if i.create_system != 3:
+                bad.append(f"{n}: create_system {i.create_system}")
+            if i.external_attr != (ZIP_DIR_ATTR if i.is_dir() else ZIP_FILE_ATTR):
+                bad.append(f"{n}: external_attr {i.external_attr:#x}")
+            if i.comment or i.extra:
+                bad.append(f"{n}: comment or central extra field")
+            if bool(i.flag_bits & 0x800) != (not n.isascii()) or i.flag_bits & ~0x800:
+                bad.append(f"{n}: flag bits {i.flag_bits:#x} (UTF-8 flag is set only for non-ASCII names)")
+            want = expected.get(n)
+            if want is None:
+                continue
+            src, method = want
+            if i.compress_type != method:
+                bad.append(f"{n}: compression method {i.compress_type}, expected {method}")
+            if src is None:
+                if not i.is_dir() or i.file_size:
+                    bad.append(f"{n}: not an empty directory entry")
+                continue
+            try:
+                data = z.read(n)
+            except Exception as e:
+                bad.append(f"{n}: unreadable ({type(e).__name__})")
+                continue
+            if data != (src if isinstance(src, bytes) else src.read_bytes()):
+                bad.append(f"{n}: bytes differ from {src if isinstance(src, bytes) else src.relative_to(ROOT)}")
+            if i.compress_type == zipfile.ZIP_DEFLATED:
+                c = zlib.compressobj(9, zlib.DEFLATED, -15)
+                if len(c.compress(data) + c.flush()) != i.compress_size:
+                    bad.append(f"{n}: not deflated at level 9")
+            local = zip_local_extra(path, i)
+            if name == "zip64.zip":
+                # id 0x0001, 16 bytes: original size, then compressed size
+                if local[:4] != struct.pack("<HH", 1, 16) or struct.unpack("<QQ", local[4:20])[0] != len(data) \
+                        or len(local) != 20:
+                    bad.append(f"{n}: no zip64 extra field in the local header")
+            elif local:
+                bad.append(f"{n}: local extra field")
+    return bad
+
+
+def zip_rewrite(src, dst, edit=lambda info, data: (info, data), comment=b"", level=9, reverse=False):
+    """Copy an archive entry by entry into dst, letting edit(info, data) change or drop (None) each one."""
+    with zipfile.ZipFile(src) as zi, zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as zo:
+        zo.comment = comment
+        for info in reversed(zi.infolist()) if reverse else zi.infolist():
+            out = edit(info, zi.read(info.filename))
+            if out:
+                zo.writestr(out[0], out[1], compress_type=out[0].compress_type, compresslevel=level)
+
+
+def zip_patch_flags(src, dst, flags):
+    """Copy an archive with every general-purpose flag field in the local and central headers set to `flags`."""
+    b = bytearray(src.read_bytes())
+    for sig, off in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        for m in re.finditer(re.escape(sig), bytes(b)):
+            b[m.start() + off:m.start() + off + 2] = struct.pack("<H", flags)
+    dst.write_bytes(bytes(b))
+
+
+def zip_mutant(name, tmp):
+    """{label: (path of a deliberately broken copy of archive `name`, text its problem list must contain)}, one
+    copy per check: CRC, truncation, entry set, duplicates, order, content, date, method, level, permissions,
+    comment, UTF-8 flag and zip64 field."""
+    src, out = ZIP_DIR / name, {}
+    with zipfile.ZipFile(src) as z:
+        first = next(i for i in z.infolist() if not i.is_dir())
+    raw = src.read_bytes()
+
+    def to(label, expect):
+        path = tmp / f"{len(out)}-{name}"
+        out[label] = (path, expect)
+        return path
+    nlen, xlen = struct.unpack("<HH", raw[first.header_offset + 26:first.header_offset + 30])
+    b = bytearray(raw)
+    b[first.header_offset + 30 + nlen + xlen + 2] ^= 0xFF   # inside the first file entry's compressed data
+    to("flipped data byte", "testzip").write_bytes(bytes(b))
+    to("truncated", "")   # any problem.write_bytes(raw[:-30])
+    zip_rewrite(src, to("entry dropped", "entries differ"), lambda i, d: None if i.filename == first.filename else (i, d))
+    zip_rewrite(src, to("extra entry", "entries differ"))
+    with zipfile.ZipFile(tmp / f"{len(out) - 1}-{name}", "a") as z:
+        z.writestr(zipfile.ZipInfo("zzz-extra.txt", ZIP_DATE), b"x")
+    zip_rewrite(src, to("duplicate name", "duplicate"))
+    with zipfile.ZipFile(tmp / f"{len(out) - 1}-{name}", "a") as z, warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        z.writestr(zipfile.ZipInfo(first.filename, ZIP_DATE), b"x")
+    if len(zipfile.ZipFile(src).namelist()) > 1:
+        zip_rewrite(src, to("entries out of order", "sorted order"), reverse=True)
+
+    def flip(i, d):
+        return (i, d) if i.is_dir() else (i, d[:-1] + bytes([d[-1] ^ 1]))
+    zip_rewrite(src, to("changed content (valid CRC)", "bytes differ"), flip)
+
+    def redate(i, d):
+        i.date_time = (2000, 1, 1, 0, 0, 0)
+        return i, d
+    zip_rewrite(src, to("wrong date", "date"), redate)
+
+    def method(i, d):
+        if not i.is_dir():
+            i.compress_type = zipfile.ZIP_STORED if i.compress_type == zipfile.ZIP_DEFLATED else zipfile.ZIP_DEFLATED
+        return i, d
+    zip_rewrite(src, to("wrong compression method", "compression method"), method)
+    # level 6 differs from level 9 only for entries big enough to compress differently; keep the copy only then
+    level6 = to("deflated at level 6", "level 9")
+    zip_rewrite(src, level6, level=6)
+    with zipfile.ZipFile(src) as a, zipfile.ZipFile(level6) as b:
+        if [i.compress_size for i in a.infolist()] == [i.compress_size for i in b.infolist()]:
+            del out["deflated at level 6"]
+            level6.unlink()
+
+    def mode(i, d):
+        i.external_attr = 0o100600 << 16
+        return i, d
+    zip_rewrite(src, to("wrong permissions", "external_attr"), mode)
+    zip_rewrite(src, to("archive comment", "archive comment"), comment=b"x")
+    if name == "unicode-names.zip":
+        zip_patch_flags(src, to("UTF-8 flag cleared", "flag bits"), 0)
+    if name == "zip64.zip":
+        zip_rewrite(src, to("no zip64 extra", "zip64"))
+        zip_patch_flags(src, to("UTF-8 flag set on an ASCII name", "flag bits"), 0x800)
+    return out
+
+
+zip_present = sorted(p.name for p in ZIP_DIR.glob("*")) if ZIP_DIR.is_dir() else []
+check(zip_present == sorted(ZIP_NAMES), f"zip/ holds {zip_present}, expected {sorted(ZIP_NAMES)}")
+zip_bad, zip_entries, zip_mutants = [], 0, 0
+with tempfile.TemporaryDirectory() as tmp_:
+    for zname in ZIP_NAMES:
+        zp = ZIP_DIR / zname
+        if not zp.is_file():
+            continue
+        problems = zip_problems(zp, zname)
+        zip_bad += [f"{zname}: {x}" for x in problems]
+        if not problems:
+            with zipfile.ZipFile(zp) as z:
+                zip_entries += len(z.namelist())
+        if zp.stat().st_size > 10 << 20:
+            zip_bad.append(f"{zname}: over 10 MiB")
+        if not problems:   # each check must fail on a deliberately broken copy (the copies are deleted with tmp_)
+            for label, (mp, expect) in zip_mutant(zname, Path(tmp_)).items():
+                zip_mutants += 1
+                if not any(expect in x for x in zip_problems(mp, zname)):
+                    zip_bad.append(f"{zname}: check missed a broken copy ({label}: expected a problem with '{expect}')")
+    inner_ok = (ZIP_DIR / "nested.zip").is_file()
+    if inner_ok:
+        with zipfile.ZipFile(ZIP_DIR / "nested.zip") as z:
+            inner_ok = z.read("periodic-table.zip") == (ZIP_DIR / "periodic-table.zip").read_bytes()
+    check(inner_ok, "nested.zip: the inner archive is not zip/periodic-table.zip")
+check(not zip_bad, f"zip/ archives: {zip_bad[:10]}")
+print(f"Zip archives: {len(zip_present)} in zip/, {zip_entries} entries opened and compared with the repository files, "
+      f"dates, methods, attributes, UTF-8 flag and zip64 field as documented; {zip_mutants} deliberately broken copies "
+      f"all rejected; problems: {zip_bad or 'none'}")
+
 # 8. blocked words in every file (xlsx and numbers parts unzipped, PDF text and metadata, the text the .xls, .xml and
 #    .numbers readers see (section 1b), everything else as bytes; negative/ files through negative_hits, which also
 #    opens their broken and encrypted containers)
@@ -1030,7 +1266,7 @@ for dirpath, dirnames, filenames in os.walk(ROOT):
             hits.append(f"{p.relative_to(ROOT)} (name)")
         data = p.read_bytes()
         rel = p.relative_to(ROOT).as_posix()
-        if rel.startswith("negative/"):
+        if rel.startswith(("negative/", "zip/")):
             if negative_hits(p, data, neg_entries.get(rel, {})):
                 hits.append(rel)
             continue

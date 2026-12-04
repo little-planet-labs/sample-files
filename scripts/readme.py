@@ -16,6 +16,7 @@ import pillow_heif
 from pypdf import PdfReader
 import xlrd
 
+import archives
 from common import IMAGE_FORMATS
 
 pillow_heif.register_heif_opener()
@@ -75,6 +76,11 @@ FORMAT_NOTES = {
              "Animations: one route trace per activity, about 60 frames (frames with no change are merged), sharing one "
              "palette of up to 128 colours taken from the final frame; every frame is mapped to its nearest palette colour without dithering.",
              "Attribution in the GIF comment extension."]),
+    "zip": ("Valid zip archives of outputs already in this repository.",
+            ["Every entry is a byte-for-byte copy of a file listed above and keeps its attribution; the one exception "
+             "is the one-line `README.txt` in `nested.zip`.",
+             "Entries are in sorted order, with fixed dates, permissions and compression level (see the timestamps below).",
+             "Each archive is under 10 MiB. Invalid and unusual archives are in `negative/zip/`."]),
     "webp": ("WebP renders.",
              ["Attribution in EXIF.",
               "One animated route trace per activity."]),
@@ -230,6 +236,33 @@ def numbers_facts(root):
     return ", ".join("{:04d}-{:02d}-{:02d} {:02d}:{:02d}:{:02d}".format(*d) for d in sorted(dates)), len(previews) == 1
 
 
+ZIP_METHODS = {zipfile.ZIP_STORED: "stored", zipfile.ZIP_DEFLATED: "deflate"}
+
+
+def zip_lines(root):
+    """README bullets for zip/: each archive with its size, entry count, compression method and description."""
+    L = []
+    for p in sorted((root / "zip").glob("*.zip")):
+        with zipfile.ZipFile(p) as z:
+            infos = z.infolist()
+        files = [i for i in infos if not i.is_dir()]
+        methods = " and ".join(sorted({ZIP_METHODS[i.compress_type] for i in files}))
+        dirs = sum(i.is_dir() for i in infos)
+        count = f"{len(infos)} {'entry' if len(infos) == 1 else 'entries'}" + (f" ({dirs} of them directories)" if dirs else "")
+        L.append(f"- {link(f'zip/{p.name}')}: {human(p.stat().st_size)}, {count}, {methods}. {archives.DESCRIPTIONS[p.name]}")
+    return L
+
+
+def zip_dates(root):
+    """The one entry date every archive in zip/ carries, as text."""
+    dates = set()
+    for p in (root / "zip").glob("*.zip"):
+        with zipfile.ZipFile(p) as z:
+            dates |= {i.date_time for i in z.infolist()}
+    assert len(dates) == 1, dates
+    return "%04d-%02d-%02d %02d:%02d:%02d" % dates.pop()
+
+
 def write(root, cache, inventory, retrieved):
     root, cache = Path(root), Path(cache)
     pt = json.loads((cache / "periodic_table.json").read_text(encoding="utf-8"))
@@ -367,7 +400,7 @@ def write(root, cache, inventory, retrieved):
                                "(an empty \"Table 1\"), the same in every file, so they don't show the data."
                                if same_preview else ""}
     L += ["## Formats", ""]
-    for folder in ["xlsx", "xls", "xml", "numbers", "csv", "md", "pdf"] + IMAGE_FORMATS:
+    for folder in ["xlsx", "xls", "xml", "numbers", "csv", "md", "pdf", "zip"] + IMAGE_FORMATS:
         d = root / folder
         if not d.exists():
             continue
@@ -375,6 +408,8 @@ def write(root, cache, inventory, retrieved):
         head, points = FORMAT_NOTES[folder]
         L += [f"### `{folder}/`", "", f"{head} {len(fs)} files, {human(sum(p.stat().st_size for p in fs))} in total.", ""]
         L += [f"- {pt_.format(**fill)}" for pt_ in points if pt_.format(**fill)]
+        if folder == "zip":
+            L += zip_lines(root)
         L.append("")
 
     # ------------------------------------------------------------------ special files
@@ -442,6 +477,8 @@ def write(root, cache, inventory, retrieved):
           xls_timestamps(root),
           f"- Excel 2003 XML (`.xml`): the document properties' Created time is the retrieval date (`{created}`).",
           f"- Numbers: every zip entry carries the fixed date `{numbers_dates}`.",
+          f"- Zip archives (`zip/`): every entry carries the date `{zip_dates(root)}` (the earliest a zip can hold), not the "
+          "retrieval date. The archives hold no comments and no extra fields except the zip64 field in `zip64.zip`.",
           "- Images, CSVs and Markdown: no timestamps are written.", "",
           "`verify.py` checks:",
           "- CSV row and column counts against the sheets.",
@@ -454,11 +491,14 @@ def write(root, cache, inventory, retrieved):
           "(compared as CSV text); that formula cells are still formulas with cached results in the `.xls` and `.xml` "
           "files and plain values in the `.numbers` files; and that the attribution is on every About sheet and in "
           "the `.xml` document properties.",
+          "- That every archive in `zip/` opens and passes its CRC test; that its entries are the expected ones and, "
+          "except `README.txt` and the inner archive in `nested.zip`, byte-identical to the repository files they copy; "
+          "and that the entry dates, compression methods, UTF-8 name flag and zip64 field are as documented.",
           "- That every link and image path in this README resolves.",
           "- That every file in `negative/` is in its manifest and every manifest entry exists; that each file is broken "
           "the way its entry says (the entry's `checks`); and that no file is over 10 MiB or the folder over 60 MiB.",
-          "- A blocked-word scan of every file, including the contents of the broken, nested and encrypted containers in "
-          "`negative/`. The `.xls`, `.xml` and `.numbers` files are also read through their readers, because their "
+          "- A blocked-word scan of every file, including the contents of the archives in `zip/` and of the broken, nested and "
+          "encrypted containers in `negative/`. The `.xls`, `.xml` and `.numbers` files are also read through their readers, because their "
           "text isn't all plain bytes (UTF-16 text, XML character references, compressed Numbers data).", ""]
     (root / "README.md").write_text("\n".join(L), encoding="utf-8")
 
